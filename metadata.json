@@ -1,0 +1,6 @@
+{
+  "name": "ExamPulse GS — UPSC & Competitive Exam MCQ Studio",
+  "description": "Practice unlimited UPSC Prelims (2021–2026) MCQs, repeated PYQs, subject-wise filters, and daily updated news-to-MCQ across all exam categories.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
