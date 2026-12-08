@@ -9,6 +9,7 @@ import {
   articles,
   bookmarks,
   categories,
+  dailySyncRuns,
   mockTests,
   newsSources,
   pyqs,
@@ -34,6 +35,15 @@ import {
   generateWeeklyVocabularyItems,
   runAiStudyAssistant,
 } from './src/services/aiService.ts';
+import {
+  classifySubjectSlug,
+  decodeXmlEntities,
+  getIndiaDateString,
+  isExamRelevantHeadline,
+  runAutomaticDailyPlatformUpdate,
+  slugifyText as slugify,
+  triggerDailyUpdateIfNewDay,
+} from './src/services/dailyUpdater.ts';
 import type {
   ArticleRecord,
   CognitiveLevel,
@@ -47,59 +57,6 @@ dotenv.config();
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT) || 3000;
-
-function slugify(text: string): string {
-  return text
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-+|-+$/g, '')
-    .slice(0, 72);
-}
-
-function decodeXmlEntities(text: string): string {
-  return text
-    .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1')
-    .replace(/&amp;/g, '&')
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&quot;/g, '"')
-    .replace(/&#39;/g, "'")
-    .replace(/&apos;/g, "'")
-    .replace(/<[^>]+>/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
-}
-
-function classifySubjectSlug(text: string): SubjectSlug {
-  const lower = text.toLowerCase();
-  if (/(rbi|gdp|inflation|repo|bank|sebi|budget|tax|fiscal|economy|trade|upi)/.test(lower)) {
-    return 'economy';
-  }
-  if (/(ai |artificial intelligence|semiconductor|quantum|biotech|isro|space|spadex|gaganyaan|science|tech|digital)/.test(lower)) {
-    return 'science-tech';
-  }
-  if (/(supreme court|parliament|constitution|bill|amendment|election|polity|act|tribunal)/.test(lower)) {
-    return 'polity';
-  }
-  if (/(climate|forest|wildlife|tiger|wetland|ramsar|carbon|environment|pollution)/.test(lower)) {
-    return 'environment';
-  }
-  if (/(drdo|missile|army|navy|air force|defence|exercise|submarine|security)/.test(lower)) {
-    return 'defence';
-  }
-  if (/(heritage|unesco|archaeolog|temple|ancient|history|freedom|dynasty)/.test(lower)) {
-    return 'history';
-  }
-  return 'geography';
-}
-
-function isExamRelevantHeadline(title: string): boolean {
-  const lower = title.toLowerCase();
-  const excluded =
-    /(bollywood|cricket|ipl|celebrity|horoscope|astrology|box office|gossip|wedding|bigg boss|trailer)/;
-  if (excluded.test(lower)) return false;
-  return true;
-}
 
 async function getOrCreateStudentProgress(userUid: string) {
   const existing = await db
@@ -128,7 +85,7 @@ async function startServer() {
   app.use(express.static(path.resolve(__dirname, 'public')));
 
   app.get('/api/health', (_req, res) => {
-    res.json({ ok: true, date: new Date().toISOString().slice(0, 10) });
+    res.json({ ok: true, date: getIndiaDateString() });
   });
 
   // SEO: robots.txt and dynamic sitemap.xml
@@ -188,10 +145,12 @@ async function startServer() {
     }
   });
 
-  // Bootstrap endpoint: loads all core public platform data cleanly
+  // Bootstrap endpoint: loads all core public platform data & triggers daily sync if new day
   app.get('/api/bootstrap', async (_req, res) => {
     try {
       await ensureSeeded();
+      triggerDailyUpdateIfNewDay();
+
       const [
         allCategories,
         allSources,
@@ -215,7 +174,11 @@ async function startServer() {
           .where(eq(questions.status, 'published'))
           .orderBy(desc(questions.id)),
         db.select().from(pyqs).orderBy(desc(pyqs.year), desc(pyqs.id)),
-        db.select().from(mockTests).where(eq(mockTests.isPublished, true)),
+        db
+          .select()
+          .from(mockTests)
+          .where(eq(mockTests.isPublished, true))
+          .orderBy(desc(mockTests.id)),
         db.select().from(videos).orderBy(desc(videos.publishedAt)),
         db
           .select()
@@ -225,6 +188,7 @@ async function startServer() {
       ]);
 
       res.json({
+        currentDate: getIndiaDateString(),
         categories: allCategories,
         sources: allSources,
         articles: publishedArticles,
@@ -799,6 +763,7 @@ async function startServer() {
         allUsers,
         allVocab,
         allResults,
+        latestSyncRows,
       ] = await Promise.all([
         db.select().from(articles).orderBy(desc(articles.id)),
         db.select().from(categories).orderBy(categories.sortOrder),
@@ -809,6 +774,7 @@ async function startServer() {
         db.select().from(users).orderBy(desc(users.createdAt)),
         db.select().from(vocabularyWords).orderBy(desc(vocabularyWords.id)),
         db.select().from(results),
+        db.select().from(dailySyncRuns).orderBy(desc(dailySyncRuns.id)).limit(1),
       ]);
 
       const articleCountByCategory: Record<string, number> = {};
@@ -826,6 +792,7 @@ async function startServer() {
         videos: allVideos,
         users: allUsers,
         vocabulary: allVocab,
+        latestSyncRun: latestSyncRows[0] || null,
         analytics: {
           totalArticles: allArticles.length,
           publishedArticles: allArticles.filter((a) => a.status === 'published').length,
@@ -1252,6 +1219,21 @@ async function startServer() {
     }
   });
 
+  // Full Automatic Daily Platform Update (Admin Manual Trigger)
+  app.post('/api/admin/auto-sync/run', requireAdmin, async (req, res) => {
+    try {
+      const summary = await runAutomaticDailyPlatformUpdate({
+        force: req.body?.force !== false,
+        triggeredBy: 'admin',
+        autoPublishNews: true,
+      });
+      res.json({ summary });
+    } catch (err) {
+      const { status, message } = formatGeminiError(err);
+      res.status(status).json({ error: message });
+    }
+  });
+
   // Vite middleware in dev, dist static in prod
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
@@ -1270,6 +1252,22 @@ async function startServer() {
 
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`IAS Classroom server running on http://localhost:${PORT}`);
+
+    // Run automatic daily update check shortly after boot, then every 4 hours for IST day rollovers
+    setTimeout(() => {
+      ensureSeeded()
+        .then(() => runAutomaticDailyPlatformUpdate({ triggeredBy: 'scheduler' }))
+        .catch((err) => console.error('Startup daily auto-sync warning:', err));
+    }, 3000);
+
+    setInterval(
+      () => {
+        ensureSeeded()
+          .then(() => runAutomaticDailyPlatformUpdate({ triggeredBy: 'scheduler' }))
+          .catch((err) => console.error('Scheduled daily auto-sync warning:', err));
+      },
+      4 * 60 * 60 * 1000
+    );
   });
 }
 

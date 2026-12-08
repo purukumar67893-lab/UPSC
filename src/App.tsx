@@ -319,6 +319,7 @@ export default function App() {
   const [mockTests, setMockTests] = useState<MockTestRecord[]>([]);
   const [videos, setVideos] = useState<VideoRecord[]>([]);
   const [vocabulary, setVocabulary] = useState<VocabularyWordRecord[]>([]);
+  const [serverDate, setServerDate] = useState<string>('');
   const [isLoadingData, setIsLoadingData] = useState<boolean>(true);
   const [loadError, setLoadError] = useState<string | null>(null);
 
@@ -341,9 +342,11 @@ export default function App() {
     }, 4500);
   }, []);
 
-  const loadBootstrap = useCallback(async () => {
-    setIsLoadingData(true);
-    setLoadError(null);
+  const loadBootstrap = useCallback(async (silent = false) => {
+    if (!silent) {
+      setIsLoadingData(true);
+      setLoadError(null);
+    }
     try {
       const res = await fetch('/api/bootstrap');
       if (!res.ok) {
@@ -358,10 +361,17 @@ export default function App() {
       setMockTests(data.mockTests || []);
       setVideos(data.videos || []);
       setVocabulary(data.vocabulary || []);
+      if (data.currentDate) {
+        setServerDate(String(data.currentDate));
+      }
     } catch (err) {
-      setLoadError(err instanceof Error ? err.message : 'Failed to load data.');
+      if (!silent) {
+        setLoadError(err instanceof Error ? err.message : 'Failed to load data.');
+      }
     } finally {
-      setIsLoadingData(false);
+      if (!silent) {
+        setIsLoadingData(false);
+      }
     }
   }, []);
 
@@ -403,6 +413,29 @@ export default function App() {
 
   useEffect(() => {
     loadBootstrap();
+  }, [loadBootstrap]);
+
+  // Automatically refresh platform content when returning to tab or when date rolls over
+  useEffect(() => {
+    let lastRefreshAt = Date.now();
+    const checkFreshness = () => {
+      const elapsedMs = Date.now() - lastRefreshAt;
+      if (elapsedMs > 15 * 60 * 1000) {
+        lastRefreshAt = Date.now();
+        loadBootstrap(true);
+      }
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        checkFreshness();
+      }
+    };
+    const timer = window.setInterval(checkFreshness, 30 * 60 * 1000);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
   }, [loadBootstrap]);
 
   useEffect(() => {
@@ -906,7 +939,7 @@ export default function App() {
           </div>
           <button
             type="button"
-            onClick={loadBootstrap}
+            onClick={() => loadBootstrap(false)}
             className="min-h-[44px] rounded-lg bg-[#0F294A] px-5 py-2 text-sm font-semibold text-white cursor-pointer"
           >
             Retry Loading
@@ -926,6 +959,7 @@ export default function App() {
               <div>
                 <div className="text-xs font-semibold text-amber-700 dark:text-amber-400">
                   IAS Classroom · UPSC, CDS, CAPF, AFCAT &amp; BPSC
+                  {serverDate ? ` · Daily Edition ${serverDate}` : ''}
                 </div>
                 <h1 className="mt-2 text-2xl sm:text-4xl font-bold tracking-tight text-slate-950 dark:text-white text-balance">
                   Smart Current Affairs, Conceptual Clarity &amp; Verified Exam Practice

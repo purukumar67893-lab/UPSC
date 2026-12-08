@@ -40,6 +40,19 @@ interface AdminAnalytics {
   articleCountByCategory: Record<string, number>;
 }
 
+interface DailySyncRunInfo {
+  syncDate: string;
+  status: string;
+  triggeredBy: string;
+  articlesPublished: number;
+  scheduledPublished: number;
+  questionsGenerated: number;
+  mockTestsUpdated: number;
+  videosSynced: number;
+  vocabularyGenerated: number;
+  summaryNote?: string | null;
+}
+
 export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
   onRefreshPublicData,
 }) => {
@@ -57,9 +70,11 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
   const [vocabulary, setVocabulary] = useState<VocabularyWordRecord[]>([]);
   const [usersList, setUsersList] = useState<UserProfileRecord[]>([]);
   const [analytics, setAnalytics] = useState<AdminAnalytics | null>(null);
+  const [latestSyncRun, setLatestSyncRun] = useState<DailySyncRunInfo | null>(null);
 
   const [isLoading, setIsLoading] = useState(false);
   const [isRunningPipeline, setIsRunningPipeline] = useState(false);
+  const [isRunningFullSync, setIsRunningFullSync] = useState(false);
   const [isGeneratingVocab, setIsGeneratingVocab] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
 
@@ -128,6 +143,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
       setVocabulary(data.vocabulary || []);
       setUsersList(data.users || []);
       setAnalytics(data.analytics || null);
+      setLatestSyncRun(data.latestSyncRun || null);
     } catch (err) {
       setStatusMsg(err instanceof Error ? err.message : 'Unable to load admin data.');
     } finally {
@@ -191,6 +207,26 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
       setStatusMsg(err instanceof Error ? err.message : 'Pipeline error.');
     } finally {
       setIsRunningPipeline(false);
+    }
+  };
+
+  const handleRunFullDailySync = async () => {
+    setIsRunningFullSync(true);
+    setStatusMsg(null);
+    try {
+      const res = await authFetch('/api/admin/auto-sync/run', {
+        method: 'POST',
+        body: JSON.stringify({ force: true }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Daily auto-sync failed.');
+      setStatusMsg(data.summary?.summaryNote || 'Daily platform update completed.');
+      await loadAdminOverview();
+      await onRefreshPublicData();
+    } catch (err) {
+      setStatusMsg(err instanceof Error ? err.message : 'Auto-sync error.');
+    } finally {
+      setIsRunningFullSync(false);
     }
   };
 
@@ -412,22 +448,57 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
           </p>
         </div>
 
-        <button
-          type="button"
-          disabled={isRunningPipeline}
-          onClick={handleRunPipeline}
-          className="inline-flex min-h-[44px] items-center gap-2 rounded-lg bg-[#0F294A] px-4 py-2 text-xs sm:text-sm font-semibold text-white hover:bg-[#163A66] disabled:opacity-60 cursor-pointer"
-        >
-          {isRunningPipeline ? (
-            <Loader2 className="h-4 w-4 animate-spin" />
-          ) : (
-            <RefreshCw className="h-4 w-4" />
-          )}
-          <span>
-            {isRunningPipeline ? 'Collecting Daily News...' : 'Run Daily News Pipeline'}
-          </span>
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            disabled={isRunningFullSync}
+            onClick={handleRunFullDailySync}
+            className="inline-flex min-h-[44px] items-center gap-2 rounded-lg bg-[#0F294A] px-4 py-2 text-xs sm:text-sm font-semibold text-white hover:bg-[#163A66] disabled:opacity-60 cursor-pointer"
+          >
+            {isRunningFullSync ? (
+              <Loader2 className="h-4 w-4 animate-spin" />
+            ) : (
+              <Sparkles className="h-4 w-4 text-amber-400" />
+            )}
+            <span>
+              {isRunningFullSync ? 'Updating All Modules...' : 'Run Full Daily Update Now'}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            disabled={isRunningPipeline}
+            onClick={handleRunPipeline}
+            className="inline-flex min-h-[44px] items-center gap-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-4 py-2 text-xs sm:text-sm font-semibold text-slate-800 dark:text-slate-100 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-60 cursor-pointer"
+          >
+            {isRunningPipeline ? (
+              <Loader2 className="h-4 w-4 animate-spin" />
+            ) : (
+              <RefreshCw className="h-4 w-4" />
+            )}
+            <span>
+              {isRunningPipeline ? 'Queuing Review...' : 'Queue News for Review'}
+            </span>
+          </button>
+        </div>
       </div>
+
+      {latestSyncRun && (
+        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 text-xs sm:text-sm flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <span className="font-bold text-[#0F294A] dark:text-amber-400">
+              Automatic Daily Update ({latestSyncRun.syncDate})
+            </span>
+            <span className="text-slate-600 dark:text-slate-400">
+              {' · '}
+              {latestSyncRun.summaryNote}
+            </span>
+          </div>
+          <div className="font-mono text-xs text-slate-500 tabular-nums">
+            News: +{latestSyncRun.articlesPublished} · Qs: +{latestSyncRun.questionsGenerated} · Videos: {latestSyncRun.videosSynced} · Vocab: +{latestSyncRun.vocabularyGenerated}
+          </div>
+        </div>
+      )}
 
       {statusMsg && (
         <div className="rounded-lg border border-blue-200 bg-blue-50 dark:bg-blue-950/30 dark:border-blue-900 px-4 py-3 text-sm text-slate-900 dark:text-blue-200">

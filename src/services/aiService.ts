@@ -15,6 +15,7 @@ export function getAiClient(): GoogleGenAI {
   return new GoogleGenAI({
     apiKey,
     httpOptions: {
+      timeout: 20000,
       headers: {
         'User-Agent': 'aistudio-build',
       },
@@ -63,7 +64,15 @@ export async function generateWithFallback(
     });
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    if (msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED')) {
+    if (
+      msg.includes('429') ||
+      msg.includes('RESOURCE_EXHAUSTED') ||
+      msg.includes('503') ||
+      msg.includes('UNAVAILABLE') ||
+      msg.toLowerCase().includes('high demand') ||
+      msg.toLowerCase().includes('timeout') ||
+      msg.toLowerCase().includes('aborted')
+    ) {
       return await ai.models.generateContent({
         model: 'gemini-3.1-flash-lite',
         contents: params.contents,

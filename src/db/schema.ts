@@ -278,3 +278,20 @@ export const studentProgress = pgTable('student_progress', {
     .default([]),
   updatedAt: timestamp('updated_at').defaultNow().notNull(),
 });
+
+// 15. Daily Automatic Platform Sync Log (prevents duplicate daily runs & records per-module updates)
+export const dailySyncRuns = pgTable('daily_sync_runs', {
+  id: serial('id').primaryKey(),
+  syncDate: text('sync_date').notNull().unique(),
+  status: text('status').notNull().default('completed'), // 'running' | 'completed' | 'partial'
+  triggeredBy: text('triggered_by').notNull().default('scheduler'),
+  articlesPublished: integer('articles_published').notNull().default(0),
+  scheduledPublished: integer('scheduled_published').notNull().default(0),
+  questionsGenerated: integer('questions_generated').notNull().default(0),
+  mockTestsUpdated: integer('mock_tests_updated').notNull().default(0),
+  videosSynced: integer('videos_synced').notNull().default(0),
+  vocabularyGenerated: integer('vocabulary_generated').notNull().default(0),
+  summaryNote: text('summary_note').default(''),
+  ranAt: timestamp('ran_at').defaultNow().notNull(),
+});
+
