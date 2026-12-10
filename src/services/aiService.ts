@@ -7,6 +7,31 @@ import type {
   SubjectSlug,
 } from '../types/platform.ts';
 
+let hydrogenCooldownUntil = 0;
+
+function isTransientAiError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  const lower = msg.toLowerCase();
+  return (
+    msg.includes('429') ||
+    msg.includes('RESOURCE_EXHAUSTED') ||
+    msg.includes('503') ||
+    msg.includes('UNAVAILABLE') ||
+    msg.includes('504') ||
+    msg.includes('DEADLINE_EXCEEDED') ||
+    msg.includes('NOT_FOUND') ||
+    lower.includes('high demand') ||
+    lower.includes('deadline') ||
+    lower.includes('timeout') ||
+    lower.includes('aborted') ||
+    lower.includes('fetch failed')
+  );
+}
+
+function sleep(ms: number) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 export function getAiClient(): GoogleGenAI {
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey) {
@@ -15,7 +40,7 @@ export function getAiClient(): GoogleGenAI {
   return new GoogleGenAI({
     apiKey,
     httpOptions: {
-      timeout: 20000,
+      timeout: 15000,
       headers: {
         'User-Agent': 'aistudio-build',
       },
@@ -25,15 +50,39 @@ export function getAiClient(): GoogleGenAI {
 
 export function formatGeminiError(err: unknown): { status: number; message: string } {
   const raw = err instanceof Error ? err.message : String(err);
+  const lower = raw.toLowerCase();
   if (
     raw.includes('429') ||
     raw.includes('RESOURCE_EXHAUSTED') ||
-    raw.toLowerCase().includes('quota')
+    lower.includes('quota')
   ) {
     return {
       status: 429,
       message:
         'Gemini API quota limit reached for your current key. Please wait a moment and retry, or select a billing-enabled API key in Settings > Secrets.',
+    };
+  }
+  if (
+    raw.includes('504') ||
+    raw.includes('DEADLINE_EXCEEDED') ||
+    lower.includes('deadline') ||
+    lower.includes('timeout')
+  ) {
+    return {
+      status: 504,
+      message:
+        'The AI service took too long to respond under load. Please retry in a moment.',
+    };
+  }
+  if (
+    raw.includes('503') ||
+    raw.includes('UNAVAILABLE') ||
+    lower.includes('high demand')
+  ) {
+    return {
+      status: 503,
+      message:
+        'The AI model is temporarily experiencing high demand. Please retry in a few seconds.',
     };
   }
   if (
@@ -57,33 +106,47 @@ export async function generateWithFallback(
   ai: GoogleGenAI,
   params: Omit<Parameters<GoogleGenAI['models']['generateContent']>[0], 'model'>
 ) {
-  try {
-    return await ai.models.generateContent({
-      model: 'gemini-4-hydrogen',
-      ...params,
-    });
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    if (
-      msg.includes('429') ||
-      msg.includes('RESOURCE_EXHAUSTED') ||
-      msg.includes('503') ||
-      msg.includes('UNAVAILABLE') ||
-      msg.toLowerCase().includes('high demand') ||
-      msg.toLowerCase().includes('timeout') ||
-      msg.toLowerCase().includes('aborted')
-    ) {
-      return await ai.models.generateContent({
-        model: 'gemini-3.1-flash-lite',
-        contents: params.contents,
-        config: {
-          ...params.config,
-          thinkingConfig: undefined,
-        },
-      });
+  const attempts: Array<{ model: string; delayMs: number }> =
+    Date.now() < hydrogenCooldownUntil
+      ? [
+          { model: 'gemini-3.5-flash-lite', delayMs: 0 },
+          { model: 'gemini-3.5-flash-lite', delayMs: 700 },
+          { model: 'gemini-3.5-flash-lite', delayMs: 1500 },
+        ]
+      : [
+          { model: 'gemini-4-hydrogen', delayMs: 0 },
+          { model: 'gemini-3.5-flash-lite', delayMs: 200 },
+          { model: 'gemini-3.5-flash-lite', delayMs: 900 },
+          { model: 'gemini-3.5-flash-lite', delayMs: 1800 },
+        ];
+
+  let lastErr: unknown;
+  for (const step of attempts) {
+    if (step.delayMs > 0) {
+      await sleep(step.delayMs);
     }
-    throw err;
+    try {
+      const config =
+        step.model === 'gemini-4-hydrogen'
+          ? params.config
+          : { ...params.config, thinkingConfig: undefined };
+      return await ai.models.generateContent({
+        model: step.model,
+        contents: params.contents,
+        config,
+      });
+    } catch (err) {
+      lastErr = err;
+      if (step.model === 'gemini-4-hydrogen' && isTransientAiError(err)) {
+        // Skip slow/overloaded primary model for 5 minutes so retries complete in ~2-3s
+        hydrogenCooldownUntil = Date.now() + 5 * 60 * 1000;
+      }
+      if (!isTransientAiError(err)) {
+        throw err;
+      }
+    }
   }
+  throw lastErr;
 }
 
 export async function generateExamQuestionsFromContext(input: {
@@ -97,7 +160,7 @@ export async function generateExamQuestionsFromContext(input: {
   isExpected?: boolean;
 }) {
   const ai = getAiClient();
-  const safeCount = Math.min(Math.max(input.count, 1), 6);
+  const safeCount = Math.min(Math.max(input.count, 1), 4);
 
   const formatGuide: Record<QuestionFormat, string> = {
     mcq: 'Standard 4-option competitive exam MCQ with crisp factual/analytical stem.',
@@ -139,19 +202,18 @@ Expected Question Mode: ${
   }
 
 Verified Context:
-${input.contextText.slice(0, 4500)}
+${input.contextText.slice(0, 2800)}
 
 Rules:
 - Never label these newly generated questions as Previous Year Questions (PYQs).
 - For MCQ/statement/match/assertion_reason, provide exactly 4 options (without "A.", "B." prefixes) and 0-indexed correctIndex (0..3).
-- For descriptive, mains_gs1..4, and essay formats, leave optionsJson as [] and provide a thorough modelAnswer.
-- Always provide "explanation" AND "wrongOptionsAnalysis" explaining why the other options are incorrect (or key evaluation points for Mains).
+- For descriptive, mains_gs1..4, and essay formats, leave optionsJson as [] and provide a concise structured modelAnswer.
+- Keep explanation and wrongOptionsAnalysis crisp and exam-focused.
 - Difficulty must be "Easy", "Medium", or "Hard".`;
 
   const response = await generateWithFallback(ai, {
     contents: prompt,
     config: {
-      thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
       responseMimeType: 'application/json',
       responseSchema: {
         type: Type.ARRAY,
@@ -283,7 +345,6 @@ Rules:
   const response = await generateWithFallback(ai, {
     contents: prompt,
     config: {
-      thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
       responseMimeType: 'application/json',
       responseSchema: {
         type: Type.OBJECT,
@@ -432,7 +493,6 @@ For each word provide:
   const response = await generateWithFallback(ai, {
     contents: prompt,
     config: {
-      thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
       responseMimeType: 'application/json',
       responseSchema: {
         type: Type.ARRAY,
